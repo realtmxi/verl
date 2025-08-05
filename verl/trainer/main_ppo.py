@@ -116,6 +116,9 @@ class TaskRunner:
             config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
         )
 
+        from openmanus_rl.environments import make_envs
+        envs, val_envs = make_envs(config)
+
         # Instantiate the tokenizer and processor.
         from verl.utils import hf_processor, hf_tokenizer
 
@@ -209,6 +212,11 @@ class TaskRunner:
         )
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
+        assert config.actor_rollout_ref.rollout.n == 1, "In verl, actor_rollout_ref.rollout.n>1 is for GRPO. In verl+env, we keep n=1, and achieve GRPO by env.rollout.n"
+
+        from openmanus_rl.multi_turn_rollout import TrajectoryCollector
+        traj_collector = TrajectoryCollector(config=config, tokenizer=tokenizer, processor=processor)
+
         from verl.utils.dataset.rl_dataset import collate_fn
 
         # Create training and validation datasets.
@@ -231,6 +239,9 @@ class TaskRunner:
             collate_fn=collate_fn,
             train_sampler=train_sampler,
             device_name=config.trainer.device,
+            traj_collector=traj_collector,
+            envs=envs,
+            val_envs=val_envs,
         )
         # Initialize the workers of the trainer.
         trainer.init_workers()

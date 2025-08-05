@@ -60,6 +60,15 @@ from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seql
 from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 
+try:
+    from openmanus_rl.multi_turn_rollout import TrajectoryCollector, adjust_batch
+    from openmanus_rl.algorithms import gigpo
+except ImportError:
+    # Handle case where openmanus_rl is not available
+    TrajectoryCollector = None
+    adjust_batch = None
+    gigpo = None
+
 WorkerType = Type[Worker]
 
 
@@ -142,7 +151,7 @@ class ResourcePoolManager:
                 )
 
 
-def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl"):
+def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, kl_penalty="kl", multi_turn=False):
     """Apply KL penalty to the token-level rewards.
 
     This function computes the KL divergence between the reference policy and current policy,
@@ -159,9 +168,20 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
             - The updated data with token-level rewards adjusted by KL penalty
             - A dictionary of metrics related to the KL penalty
     """
-    response_mask = data.batch["response_mask"]
+    # Get response length and masks
+    responses = data.batch.get("responses", data.batch.get("response_ids"))
+    response_length = responses.size(1) if responses is not None else data.batch["response_mask"].size(1)
     token_level_scores = data.batch["token_level_scores"]
     batch_size = data.batch.batch_size[0]
+    
+    # Handle multi-turn vs single-turn masking
+    if multi_turn and "loss_mask" in data.batch:
+        response_mask = data.batch["loss_mask"][:, -response_length:]
+    elif "response_mask" in data.batch:
+        response_mask = data.batch["response_mask"]
+    else:
+        attention_mask = data.batch["attention_mask"]
+        response_mask = attention_mask[:, -response_length:]
 
     # compute kl between ref_policy and current policy
     # When apply_kl_penalty, algorithm.use_kl_in_reward=True, so the reference model has been enabled.
@@ -182,6 +202,53 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
 
     metrics = {"actor/reward_kl_penalty": current_kl, "actor/reward_kl_penalty_coeff": beta}
 
+    return data, metrics
+
+
+def apply_invalid_action_penalty(data: DataProto, invalid_action_penalty_coef: float):
+    """Apply penalty for invalid actions in the environment.
+    
+    This function applies penalties to rewards when actions are invalid in the environment,
+    helping the model learn to avoid invalid actions.
+    
+    Args:
+        data: DataProto containing batch data
+        invalid_action_penalty_coef: Coefficient for the invalid action penalty
+        
+    Returns:
+        Updated data and metrics dictionary
+    """
+    reward_tensor = data.batch['token_level_scores']
+    if 'step_rewards' in data.batch.keys():
+        step_rewards = data.batch['step_rewards']
+    
+    for i in range(len(data)):
+        data_item = data[i]  # DataProtoItem
+        
+        if 'is_action_valid' not in data_item.non_tensor_batch:
+            continue
+            
+        prompt_ids = data_item.batch['prompts']
+        prompt_length = prompt_ids.shape[-1]
+        
+        valid_response_length = data_item.batch['attention_mask'][prompt_length:].sum()
+        
+        action_valids = data_item.non_tensor_batch['is_action_valid'].astype(np.float32)
+        action_invalids = torch.tensor(1 - action_valids, dtype=torch.float32, device=prompt_ids.device).squeeze(0)
+        
+        # invalid action penalty
+        reward_tensor[i, valid_response_length - 1] -= invalid_action_penalty_coef * action_invalids
+        
+        if 'step_rewards' in data.batch.keys():
+            step_rewards[i] -= invalid_action_penalty_coef * action_invalids
+    
+    # Calculate metrics
+    if 'is_action_valid' in data.non_tensor_batch:
+        valid_action_ratio = np.mean(data.non_tensor_batch['is_action_valid'].astype(np.float32)).item()
+        metrics = {'valid_action_ratio': valid_action_ratio}
+    else:
+        metrics = {}
+    
     return data, metrics
 
 
@@ -211,6 +278,7 @@ def compute_advantage(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    multi_turn: bool = False,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -233,6 +301,11 @@ def compute_advantage(
     # Back-compatible with trainers that do not compute response mask in fit
     if "response_mask" not in data.batch.keys():
         data.batch["response_mask"] = compute_response_mask(data)
+    
+    # Handle multi-turn conversations
+    if multi_turn and "loss_mask" in data.batch:
+        response_length = data.batch["response_mask"].size(1)
+        data.batch["response_mask"] = data.batch["loss_mask"][:, -response_length:]
     # prepare response group
     if adv_estimator == AdvantageEstimator.GAE:
         # Compute advantages and returns using Generalized Advantage Estimation (GAE)
@@ -260,6 +333,26 @@ def compute_advantage(
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+        )
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+    elif adv_estimator == AdvantageEstimator.GIGPO:
+        # Group-in-Group Policy Optimization
+        if gigpo is None:
+            raise ImportError("GiGPO requires openmanus_rl.algorithms.gigpo module")
+        
+        # GiGPO specific parameters
+        gigpo_mode = config.get("gigpo_mode", "mean_std_norm") if config else "mean_std_norm"
+        step_advantage_w = config.get("step_advantage_w", 1.0) if config else 1.0
+        
+        advantages, returns = gigpo.compute_gigpo_outcome_advantage(
+            token_level_rewards=data.batch["token_level_rewards"],
+            response_mask=data.batch["response_mask"],
+            index=data.non_tensor_batch.get("uid"),
+            traj_index=data.non_tensor_batch.get("traj_uid"),
+            step_rewards=data.batch.get("step_rewards"),
+            step_advantage_w=step_advantage_w,
+            mode=gigpo_mode,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -301,6 +394,9 @@ class RayPPOTrainer:
         collate_fn=None,
         train_sampler: Optional[Sampler] = None,
         device_name="cuda",
+        traj_collector=None,
+        envs=None,
+        val_envs=None,
     ):
         """
         Initialize distributed PPO trainer with Ray backend.
@@ -328,6 +424,9 @@ class RayPPOTrainer:
         self.config = config
         self.reward_fn = reward_fn
         self.val_reward_fn = val_reward_fn
+        self.envs = envs
+        self.val_envs = val_envs
+        self.traj_collector = traj_collector
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
@@ -718,13 +817,24 @@ class RayPPOTrainer:
                 else self.config.actor_rollout_ref.rollout.agent.num_workers
             )
             test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
-            if not self.async_rollout_mode:
-                test_output_gen_batch_padded = self.actor_rollout_wg.generate_sequences(test_gen_batch_padded)
+            
+            # Check if we have traj_collector for multi-turn loop
+            if hasattr(self, 'traj_collector') and self.traj_collector is not None:
+                # Use multi-turn loop for agent-environment interaction
+                test_output_gen_batch = self.traj_collector.multi_turn_loop(
+                    gen_batch=test_gen_batch,
+                    actor_rollout_wg=self.actor_rollout_wg,
+                    envs=self.val_envs,
+                    is_train=False,
+                )
             else:
-                test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
-
-            # unpad
-            test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
+                # Standard generation without environment interaction
+                if not self.async_rollout_mode:
+                    test_output_gen_batch_padded = self.actor_rollout_wg.generate_sequences(test_gen_batch_padded)
+                else:
+                    test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
+                # unpad
+                test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
 
             print("validation generation end")
 
@@ -1131,14 +1241,27 @@ class RayPPOTrainer:
                 with marked_timer("step", timing_raw):
                     # generate a batch
                     with marked_timer("gen", timing_raw, color="red"):
-                        if not self.async_rollout_mode:
-                            gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
+                        # Check if we have traj_collector for multi-turn loop
+                        if hasattr(self, 'traj_collector') and self.traj_collector is not None:
+                            # Use multi-turn loop for agent-environment interaction
+                            gen_batch_output = self.traj_collector.multi_turn_loop(
+                                gen_batch=gen_batch,
+                                actor_rollout_wg=self.actor_rollout_wg,
+                                envs=self.envs,
+                                is_train=True,
+                            )
                         else:
-                            # vllm should set async_rollout_mode to enable async rollout
-                            # sglang turns on async_rollout_mode by default
-                            gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch)
-                        timing_raw.update(gen_batch_output.meta_info["timing"])
-                        gen_batch_output.meta_info.pop("timing", None)
+                            # Standard generation without environment interaction
+                            if not self.async_rollout_mode:
+                                gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch)
+                            else:
+                                # vllm should set async_rollout_mode to enable async rollout
+                                # sglang turns on async_rollout_mode by default
+                                gen_batch_output = self.async_rollout_manager.generate_sequences(gen_batch)
+                        
+                        if "timing" in gen_batch_output.meta_info:
+                            timing_raw.update(gen_batch_output.meta_info["timing"])
+                            gen_batch_output.meta_info.pop("timing", None)
 
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with marked_timer("gen_max", timing_raw, color="purple"):
@@ -1164,6 +1287,19 @@ class RayPPOTrainer:
                         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
                     batch = batch.union(gen_batch_output)
+                    
+                    # Compute step rewards for GiGPO if needed
+                    if self.config.algorithm.adv_estimator == AdvantageEstimator.GIGPO:
+                        if gigpo is not None and hasattr(gigpo, 'compute_step_discounted_returns'):
+                            step_rewards_tensor = gigpo.compute_step_discounted_returns(
+                                batch=batch,
+                                gamma=self.config.algorithm.gamma
+                            )
+                            batch.batch['step_rewards'] = step_rewards_tensor
+                    
+                    # Adjust batch for multi-turn environments if needed
+                    if adjust_batch is not None and hasattr(self, 'traj_collector') and self.traj_collector is not None:
+                        batch = adjust_batch(self.config, batch)
 
                     if "response_mask" not in batch.batch:
                         batch.batch["response_mask"] = compute_response_mask(batch)
@@ -1273,6 +1409,7 @@ class RayPPOTrainer:
                             num_repeat=self.config.actor_rollout_ref.rollout.n,
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             config=self.config.algorithm,
+                            multi_turn=hasattr(self, 'traj_collector') and self.traj_collector is not None,
                         )
 
                     # update critic
