@@ -1186,6 +1186,49 @@ class RayPPOTrainer:
             self.config.actor_rollout_ref.rollout.name == "sglang"
             and self.config.actor_rollout_ref.rollout.multi_turn.enable
         )
+        
+        def _filter_rollout(batch):
+            """filter rollout based on in-group max - in-group mean. We want those groups to have high-quality rollouts that deviates significantly from the mean"""
+            rollout_filter_ratio = self.config.actor_rollout_ref.rollout.get("rollout_filter_ratio", 0.5)
+            num_groups, group_size = self.config.data.train_batch_size, self.config.env.rollout.n
+
+            rewards_raw = batch.non_tensor_batch['rewards']  # (num_groups * group_size,)
+            rm_scores = torch.from_numpy(rewards_raw).view(num_groups, group_size)
+            in_group_std = rm_scores.std(dim=-1)
+            in_group_max = rm_scores.max(dim=-1).values
+            in_group_mean = rm_scores.mean(dim=-1)
+            if rollout_filter_ratio == 1:
+                return batch, {"rollout/in_group_std": in_group_std.mean(), "rollout/in_group_max": in_group_max.mean(), "rollout/in_group_mean": in_group_mean.mean(), "rollout/chosen_in_group_std": in_group_std.mean(), "rollout/chosen_in_group_max": in_group_max.mean(), "rollout/chosen_in_group_mean": in_group_mean.mean()}
+
+            filter_type = self.config.actor_rollout_ref.rollout.get("rollout_filter_type", "std")
+            if filter_type == "std_rev":
+                top_groups = (-in_group_std).topk(int(rollout_filter_ratio * num_groups)).indices
+            elif filter_type == "std":
+                top_groups = in_group_std.topk(int(rollout_filter_ratio * num_groups)).indices
+            else:
+                raise ValueError(f"Invalid rollout filter type: {self.config.actor_rollout_ref.rollout.rollout_filter_type}")
+
+            mask = torch.zeros(num_groups, dtype=torch.bool)
+            mask[top_groups] = True
+            mask = mask.unsqueeze(1).expand(-1, group_size).flatten()  # (num_groups * group_size,)
+
+            batch.batch = batch.batch[mask]
+
+            for key, value in batch.non_tensor_batch.items():
+                if isinstance(value, np.ndarray):
+                    batch.non_tensor_batch[key] = value[mask]
+                else:
+                    batch.non_tensor_batch[key] = [v for v, m in zip(value, mask) if m]
+
+            metrics = {
+                "rollout/in_group_std": in_group_std.mean(),
+                "rollout/in_group_max": in_group_max.mean(),
+                "rollout/in_group_mean": in_group_mean.mean(),
+                "rollout/chosen_in_group_std": in_group_std[top_groups].mean(),
+                "rollout/chosen_in_group_max": in_group_max[top_groups].mean(),
+                "rollout/chosen_in_group_mean": in_group_mean[top_groups].mean()
+            }
+            return batch, metrics
 
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
@@ -1250,6 +1293,8 @@ class RayPPOTrainer:
                                 envs=self.envs,
                                 is_train=True,
                             )
+                            
+                            gen_batch_output, metrics = _filter_rollout(gen_batch_output)
                         else:
                             # Standard generation without environment interaction
                             if not self.async_rollout_mode:
