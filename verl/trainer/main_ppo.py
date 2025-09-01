@@ -204,12 +204,22 @@ class TaskRunner:
             mapping[Role.RefPolicy] = global_pool_id
 
         # Load the reward manager for training and validation.
-        reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
-        )
-        val_reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
-        )
+        # reward_fn = load_reward_manager(
+        #     config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
+        # )
+        # val_reward_fn = load_reward_manager(
+        #     config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
+        # )
+        reward_manager_name = config.reward_model.get("reward_manager", "episode")
+        if reward_manager_name == 'episode':
+            from openmanus_rl.reward_manager.episode import EpisodeRewardManager
+            reward_manager_cls = EpisodeRewardManager
+        else:
+            raise NotImplementedError
+
+        reward_fn = reward_manager_cls(tokenizer=tokenizer, num_examine=0, normalize_by_length=False)
+        val_reward_fn = reward_manager_cls(tokenizer=tokenizer, num_examine=1, normalize_by_length=False)
+        
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
         assert config.actor_rollout_ref.rollout.n == 1, "In verl, actor_rollout_ref.rollout.n>1 is for GRPO. In verl+env, we keep n=1, and achieve GRPO by env.rollout.n"
