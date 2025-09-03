@@ -1187,29 +1187,62 @@ class RayPPOTrainer:
             and self.config.actor_rollout_ref.rollout.multi_turn.enable
         )
 
+        # Check if modular training is enabled
+        train_modular = self.config.trainer.get("train_modular", False)
+        module_iterations_per_epoch = self.config.trainer.get("module_iterations_per_epoch", 4)
+        random_seed = self.config.trainer.get("random_seed", 42)
+        
+        # Initialize modular training if enabled
+        if train_modular and hasattr(self, 'traj_collector') and self.traj_collector.reward_manager:
+            modules = ['planner', 'executor', 'reflection', 'memory_use']
+            print(f"Modular training enabled with modules: {modules}")
+        else:
+            modules = None
+        
         for epoch in range(self.config.trainer.total_epochs):
-            for batch_dict in self.train_dataloader:
-                do_profile = (
-                    self.global_steps in self.config.trainer.profile_steps
-                    if self.config.trainer.profile_steps is not None
-                    else False
-                )
-                if do_profile:
-                    self.actor_rollout_wg.start_profile()
-                    if self.use_reference_policy:
-                        self.ref_policy_wg.start_profile()
-                    if self.use_critic:
-                        self.critic_wg.start_profile()
-                    if self.use_rm:
-                        self.rm_wg.start_profile()
+            # Get module order for this epoch if modular training is enabled
+            epoch_modules = None
+            if train_modular and modules and hasattr(self, 'traj_collector') and self.traj_collector.reward_manager:
+                # Randomize module order for this epoch
+                import numpy as np
+                np.random.seed(random_seed + epoch)
+                epoch_modules = modules.copy()
+                np.random.shuffle(epoch_modules)
+                print(f"Epoch {epoch} module order: {epoch_modules}")
+            
+            # Determine number of iterations for this epoch
+            iterations_this_epoch = module_iterations_per_epoch if (train_modular and epoch_modules) else 1
+            
+            for iteration in range(iterations_this_epoch):
+                # Set current module if modular training is enabled
+                if epoch_modules:
+                    current_module = epoch_modules[iteration]
+                    print(f"Epoch {epoch}, Iteration {iteration + 1}/{iterations_this_epoch}: Training on module '{current_module}'")
+                    self.traj_collector.current_module = current_module
+                
+                # Train on all batches for this iteration
+                for batch_dict in self.train_dataloader:
+                    do_profile = (
+                        self.global_steps in self.config.trainer.profile_steps
+                        if self.config.trainer.profile_steps is not None
+                        else False
+                    )
+                    if do_profile:
+                        self.actor_rollout_wg.start_profile()
+                        if self.use_reference_policy:
+                            self.ref_policy_wg.start_profile()
+                        if self.use_critic:
+                            self.critic_wg.start_profile()
+                        if self.use_rm:
+                            self.rm_wg.start_profile()
 
-                metrics = {}
-                timing_raw = {}
-                batch: DataProto = DataProto.from_single_dict(batch_dict)
+                    metrics = {}
+                    timing_raw = {}
+                    batch: DataProto = DataProto.from_single_dict(batch_dict)
 
-                batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+                    batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
 
-                non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
+                    non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
 
                 if "multi_modal_data" in batch.non_tensor_batch:
                     non_tensor_batch_keys_to_pop.append("multi_modal_data")

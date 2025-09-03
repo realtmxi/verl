@@ -215,7 +215,29 @@ class TaskRunner:
         assert config.actor_rollout_ref.rollout.n == 1, "In verl, actor_rollout_ref.rollout.n>1 is for GRPO. In verl+env, we keep n=1, and achieve GRPO by env.rollout.n"
 
         from openmanus_rl.multi_turn_rollout import TrajectoryCollector
-        traj_collector = TrajectoryCollector(config=config, tokenizer=tokenizer, processor=processor)
+        
+        # Check if modular training is enabled
+        train_modular = config.trainer.get("train_modular", False)
+        reward_manager = None
+        
+        if train_modular:
+            from openmanus_rl.rewards.modular_reward_manager import ModularRewardManager
+            reward_model_url = config.trainer.get("reward_model_url", "http://localhost:8100")
+            print(f"Modular training enabled with reward model at {reward_model_url}")
+            
+            # Initialize reward manager for modular training
+            reward_manager = ModularRewardManager(
+                reward_model_url=reward_model_url,
+                env_weight=config.trainer.get("env_reward_weight", 0.5),
+                model_weight=config.trainer.get("model_reward_weight", 0.5)
+            )
+        
+        traj_collector = TrajectoryCollector(
+            config=config, 
+            tokenizer=tokenizer, 
+            processor=processor,
+            reward_manager=reward_manager
+        )
 
         from verl.utils.dataset.rl_dataset import collate_fn
 
